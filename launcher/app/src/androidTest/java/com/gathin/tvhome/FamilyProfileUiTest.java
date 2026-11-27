@@ -66,7 +66,11 @@ public final class FamilyProfileUiTest {
 
     @Before public void setUp() throws Exception {
         Assume.assumeTrue("Family profile UI tests are restricted to Android emulators", isEmulator());
-        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_HOME);
+        try (java.io.InputStream output = new android.os.ParcelFileDescriptor.AutoCloseInputStream(
+                InstrumentationRegistry.getInstrumentation().getUiAutomation()
+                        .executeShellCommand("input keyevent " + KeyEvent.KEYCODE_HOME))) {
+            while (output.read() != -1) { /* Wait for the system Home key. */ }
+        }
         InstrumentationRegistry.getInstrumentation().waitForIdleSync();
         Context target = InstrumentationRegistry.getInstrumentation().getTargetContext();
         originalAutoTime = Settings.Global.getInt(target.getContentResolver(), Settings.Global.AUTO_TIME, 0);

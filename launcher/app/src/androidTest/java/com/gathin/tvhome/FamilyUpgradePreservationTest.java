@@ -93,21 +93,19 @@ public final class FamilyUpgradePreservationTest {
         marker.setProperty("launcher_state_sha256", propertiesFingerprint(read(pinFile)));
         marker.setProperty("family_state_sha256", propertiesFingerprint(read(familyFile)));
         marker.setProperty("test_day", day.toString());
-        Context test = InstrumentationRegistry.getInstrumentation().getContext();
-        write(new File(test.getFilesDir(), MARKER_FILE), marker);
+        write(new File(target.getFilesDir(), MARKER_FILE), marker);
     }
 
     @Test public void verifySyntheticStateAfterInPlaceUpdate() throws Exception {
         assumeExplicitUpgradeRun();
         Bundle arguments = InstrumentationRegistry.getArguments();
         Context target = InstrumentationRegistry.getInstrumentation().getTargetContext();
-        int expectedCode = arguments.getInt("expected.version", -1);
+        int expectedCode = Integer.parseInt(arguments.getString("expected.version", "-1"));
         assertTrue("Pass expected.version for this update step", expectedCode > 0);
         PackageInfo info = target.getPackageManager().getPackageInfo(target.getPackageName(), 0);
         assertEquals(expectedCode, info.versionCode);
 
-        Context test = InstrumentationRegistry.getInstrumentation().getContext();
-        Properties marker = read(new File(test.getFilesDir(), MARKER_FILE));
+        Properties marker = read(new File(target.getFilesDir(), MARKER_FILE));
         assertNotNull("Seed the synthetic state before verifying", marker.getProperty("launcher_state_sha256"));
         File pinFile = new File(target.getFilesDir(), "launcher-state.properties");
         Properties launcher = read(pinFile);
@@ -142,7 +140,7 @@ public final class FamilyUpgradePreservationTest {
         Bundle arguments = InstrumentationRegistry.getArguments();
         Assume.assumeTrue("Update preservation fixtures are restricted to Android emulators", isEmulator());
         Assume.assumeTrue("Only run explicitly on the disposable emulator",
-                arguments.getBoolean("family.upgrade.fixture", false));
+                Boolean.parseBoolean(arguments.getString("family.upgrade.fixture", "false")));
     }
 
     private static boolean isEmulator() {

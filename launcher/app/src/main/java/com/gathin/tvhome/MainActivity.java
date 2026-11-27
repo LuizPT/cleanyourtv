@@ -324,9 +324,6 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         if (familyStore.hasPendingSession()) {
             reconcileFamilyForLauncher();
         }
-        if (familyStore.hasPendingSession() && familyStore.isEnabled() && FamilyUsageAccess.isGranted(this)) {
-            startFamilySessionMonitor();
-        }
         registerFamilyScreenReceiver();
         defaultDockOrder = new ArrayList<>(cfg.dockApps);
         protectedApps = new HashSet<>(launcherState.protectedApps());
@@ -2144,6 +2141,10 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     }
 
     private boolean open(Intent i, boolean showError, boolean familyAuthorizationChecked) {
+        return open(i, showError, familyAuthorizationChecked, null);
+    }
+
+    private boolean open(Intent i, boolean showError, boolean familyAuthorizationChecked, Runnable fallback) {
         if (!parentalStateAvailable()) return false;
         if (i == null) {
             if (showError) Toast.makeText(this, R.string.not_available, Toast.LENGTH_SHORT).show();
@@ -2153,10 +2154,12 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         String pkg = targetPackage(i);
         if (LauncherState.requiresPin(protectedApps, pkg)) {
             String label = appLabel(pkg);
-            authenticate(getString(R.string.sequence_unlock_app, label), () -> performOpen(i, showError));
+            authenticate(getString(R.string.sequence_unlock_app, label), () -> {
+                if (familyAllowsIntent(i)) dispatchAuthorizedOpen(i, showError, fallback);
+            });
             return true;
         }
-        return dispatchAuthorizedOpen(i, showError);
+        return dispatchAuthorizedOpen(i, showError, fallback);
     }
 
     private String targetPackage(Intent i) {
@@ -2305,17 +2308,6 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         activeFamilyProfile = profile;
         updateFamilyStatus();
         if (refreshApps && adapter != null) reloadApps(false);
-    }
-
-    private void startFamilySessionMonitor() {
-        if (familyStore == null || !familyStore.isEnabled() || !familyStore.hasPendingSession()
-                || (familyStore.snapshot(familyToday()).sessionProfile != FamilyProfileStore.Profile.ADULT
-                && !FamilyUsageAccess.isGranted(this))) return;
-        try {
-            startForegroundService(new Intent(this, FamilySessionMonitorService.class));
-        } catch (RuntimeException unavailable) {
-            // A pending child session remains fail-closed; Home will ask an adult to review it.
-        }
     }
 
     private void openFamilyUsageAccessSettings() {
@@ -2507,13 +2499,6 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         diagnosticMinutesNextLaunch = 0;
         trackedFamilyProfile = activeFamilyProfile;
         familyLimitNotified = false;
-        try {
-            startForegroundService(new Intent(this, FamilySessionMonitorService.class));
-        } catch (RuntimeException cannotStartMonitor) {
-            abortFamilyUsageSession();
-            Toast.makeText(this, R.string.family_monitor_error, Toast.LENGTH_LONG).show();
-            return false;
-        }
         return true;
     }
 
@@ -2527,7 +2512,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
                     now.toLocalDate(), ZoneId.systemDefault().getId());
             handleFamilyUsageUpdate(update);
             trackedFamilyProfile = null;
-            stopService(new Intent(this, FamilySessionMonitorService.class));
+            FamilySessionMonitorService.requestStop();
         }
         if (familyLaunchInFlight && familyEnabled()) setActiveFamilyProfile(null);
         familyLaunchInFlight = false;
@@ -2535,12 +2520,13 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     }
 
     private void abortFamilyUsageSession() {
-        if (familyStore == null || !familyStore.hasPendingSession()) return;
-        ZonedDateTime now = familyNow();
-        familyStore.finishSession(now.toLocalDate(), now.toInstant().toEpochMilli(),
-                SystemClock.elapsedRealtime(), SystemClock.uptimeMillis());
+        if (familyStore != null && familyStore.hasPendingSession()) {
+            ZonedDateTime now = familyNow();
+            familyStore.finishSession(now.toLocalDate(), now.toInstant().toEpochMilli(),
+                    SystemClock.elapsedRealtime(), SystemClock.uptimeMillis());
+        }
         trackedFamilyProfile = null;
-        stopService(new Intent(this, FamilySessionMonitorService.class));
+        FamilySessionMonitorService.requestStop();
     }
 
     private void handleFamilyUsageUpdate(FamilyProfileStore.UsageUpdate update) {
@@ -3277,7 +3263,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
                     Toast.makeText(this, R.string.family_storage_error, Toast.LENGTH_LONG).show();
                     return;
                 }
-                stopService(new Intent(this, FamilySessionMonitorService.class));
+                FamilySessionMonitorService.requestStop();
             }
             if (!familyStore.clearReturnHomeOnWake()) {
                 Toast.makeText(this, R.string.family_storage_error, Toast.LENGTH_LONG).show();
@@ -3438,7 +3424,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
                 Toast.makeText(this, R.string.family_storage_error, Toast.LENGTH_LONG).show();
                 return;
             }
-            stopService(new Intent(this, FamilySessionMonitorService.class));
+            FamilySessionMonitorService.requestStop();
             setActiveFamilyProfile(null);
             dialog.dismiss();
             Toast.makeText(this, R.string.family_storage_recovered, Toast.LENGTH_LONG).show();
@@ -3869,7 +3855,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         }
         if (snapshot.enabled) {
             finishFamilyUsageSession();
-            stopService(new Intent(this, FamilySessionMonitorService.class));
+            FamilySessionMonitorService.requestStop();
             setActiveFamilyProfile(null);
         } else {
             reloadTiles();
@@ -4542,13 +4528,29 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
 
     private boolean performOpen(Intent i, boolean showError) {
         if (!familyAllowsIntent(i)) return false;
-        return dispatchAuthorizedOpen(i, showError);
+        return dispatchAuthorizedOpen(i, showError, null);
     }
 
-    private boolean dispatchAuthorizedOpen(Intent i, boolean showError) {
-        boolean familySession = familyEnabled();
-        boolean tracking = familySession && beginFamilyUsageSession(i);
-        if (familySession && !tracking) return false;
+    private boolean dispatchAuthorizedOpen(Intent i, boolean showError, Runnable fallback) {
+        if (!familyEnabled()) return launchAuthorizedIntent(i, showError, false);
+        if (!beginFamilyUsageSession(i)) return false;
+        FamilyTimePolicy.Profile profile = activeFamilyProfile;
+        int label = profile == FamilyTimePolicy.Profile.ADULT ? R.string.family_profile_adult
+                : profile == FamilyTimePolicy.Profile.XBOX ? R.string.family_profile_xbox
+                : R.string.family_profile_child;
+        FamilySessionMonitorService.startForLaunch(this, label, ready -> {
+            if (!ready || !familyActivityResumed || !isScreenInteractive()
+                    || activeFamilyProfile != profile) {
+                abortFamilyUsageSession();
+                if (!ready) Toast.makeText(this, R.string.family_monitor_error, Toast.LENGTH_LONG).show();
+                return;
+            }
+            if (!launchAuthorizedIntent(i, showError, true) && fallback != null) fallback.run();
+        });
+        return true;
+    }
+
+    private boolean launchAuthorizedIntent(Intent i, boolean showError, boolean tracking) {
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         boolean xboxInput = familyEnabled() && activeFamilyProfile == FamilyTimePolicy.Profile.XBOX
                 && passthroughInputId(i.getData()) != null;
@@ -4593,6 +4595,13 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         Uri uri = TvContract.buildChannelUriForPassthroughInput(inputId);
         Intent view = new Intent(Intent.ACTION_VIEW).setDataAndType(uri, "vnd.android.cursor.item/channel")
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (familyAuthorizationChecked) {
+            Runnable fallback = () -> {
+                if (inputAction.isEmpty()) Toast.makeText(this, R.string.not_available, Toast.LENGTH_SHORT).show();
+                else open(new Intent(inputAction).setDataAndType(uri, "vnd.android.cursor.item/channel"), true);
+            };
+            return logXboxLauncherPath(launcherStarted, xbox, open(view, false, true, fallback));
+        }
         if (open(view, false, familyAuthorizationChecked)) return logXboxLauncherPath(launcherStarted, xbox, true);
         if (inputAction.isEmpty()) {
             Toast.makeText(this, R.string.not_available, Toast.LENGTH_SHORT).show();

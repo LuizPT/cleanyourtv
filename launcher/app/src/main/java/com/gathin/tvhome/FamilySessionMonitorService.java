@@ -28,6 +28,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.TimeZone;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 /**
  * Runs only while a family profile has launched another app. Usage Access supplies package-level
@@ -35,10 +36,35 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public final class FamilySessionMonitorService extends Service {
     static final String ACTION_STOP = "com.gathin.tvhome.action.STOP_FAMILY_SESSION";
+    private static final String EXTRA_REQUEST = "monitor_request";
+    private static final String EXTRA_PROFILE = "monitor_profile";
     private static final String CHANNEL_ID = "family-session";
     private static final int NOTIFICATION_ID = 2404;
     private static final long POLL_MS = 10_000L;
     private static final long HOME_RETRY_MS = 4_000L;
+
+    // Activity and Service lifecycle callbacks share the main thread and the same process.
+    private static FamilySessionMonitorService running;
+    private static int request;
+    private static Consumer<Boolean> pendingLaunch;
+    private int lastStartId;
+
+    static void startForLaunch(Context context, int profileLabel, Consumer<Boolean> onReady) {
+        pendingLaunch = onReady;
+        try {
+            context.startForegroundService(new Intent(context, FamilySessionMonitorService.class)
+                    .putExtra(EXTRA_REQUEST, ++request).putExtra(EXTRA_PROFILE, profileLabel));
+        } catch (RuntimeException rejected) {
+            pendingLaunch = null;
+            onReady.accept(false);
+        }
+    }
+
+    static void requestStop() {
+        pendingLaunch = null;
+        // No stopService(): Android 9 can kill the process if it tears down a pending FGS.
+        if (running != null && running.lastStartId != 0) running.stopDeliveredStart();
+    }
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicBoolean clockTransitionPending = new AtomicBoolean();
@@ -135,13 +161,16 @@ public final class FamilySessionMonitorService extends Service {
 
     @Override public void onCreate() {
         super.onCreate();
+        running = this;
+        createNotificationChannel();
+    }
+
+    private void initializeMonitor() {
         workerThread = new HandlerThread("family-session-monitor");
         workerThread.start();
         workerHandler = new Handler(workerThread.getLooper());
-        store = new FamilyProfileStore(new File(getFilesDir(), "family-profiles.properties"));
         usageStats = (UsageStatsManager) getSystemService(USAGE_STATS_SERVICE);
         timeOverlay = new FamilyTimeOverlay(this);
-        createNotificationChannel();
         IntentFilter filter = new IntentFilter();
         filter.addAction(Intent.ACTION_SCREEN_OFF);
         filter.addAction(Intent.ACTION_SCREEN_ON);
@@ -153,15 +182,45 @@ public final class FamilySessionMonitorService extends Service {
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
-            stopMonitor();
+        lastStartId = startId;
+        int incoming = intent == null ? 0 : intent.getIntExtra(EXTRA_REQUEST, 0);
+        boolean launchRequest = incoming != 0;
+        Consumer<Boolean> launch = launchRequest && incoming == request ? pendingLaunch : null;
+        if (launch != null) pendingLaunch = null;
+        int profileLabel = intent == null ? 0 : intent.getIntExtra(EXTRA_PROFILE, 0);
+        try {
+            // Even a cancelled, empty or explicit STOP delivery must satisfy Android's
+            // foreground obligation before the service can stop.
+            startForeground(NOTIFICATION_ID, buildNotification(profileLabel));
+        } catch (RuntimeException unavailable) {
+            stopDeliveredStart();
+            if (launch != null) launch.accept(false);
             return START_NOT_STICKY;
         }
+        finishing = false;
+        if ((launchRequest && launch == null) || (intent != null && ACTION_STOP.equals(intent.getAction()))) {
+            stopDeliveredStart();
+            return START_NOT_STICKY;
+        }
+        if (store == null) store = new FamilyProfileStore(new File(getFilesDir(), "family-profiles.properties"));
         if (!store.isEnabled() || !store.hasPendingSession()) {
-            stopMonitor();
+            stopDeliveredStart();
+            if (launch != null) launch.accept(false);
             return START_NOT_STICKY;
         }
-        startForeground(NOTIFICATION_ID, buildNotification());
+        if (launch != null) {
+            FamilyProfileStore.Snapshot snapshot = store.snapshot(LocalDate.now(ZoneId.systemDefault()));
+            if (store.hasStorageError() || snapshot.clockUncertain || snapshot.mustReturnHome
+                    || !FamilyUsageAccess.isGranted(this)
+                    || getSystemService(UsageStatsManager.class) == null) {
+                stopDeliveredStart();
+                launch.accept(false);
+                return START_NOT_STICKY;
+            }
+        }
+        if (workerHandler == null) initializeMonitor();
+        if (launch != null) launch.accept(true);
+        if (finishing) return START_NOT_STICKY;
         if (workerHandler != null) {
             workerHandler.removeCallbacksAndMessages(null);
             workerHandler.post(() -> {
@@ -199,6 +258,7 @@ public final class FamilySessionMonitorService extends Service {
     }
 
     @Override public void onDestroy() {
+        if (running == this) running = null;
         finishing = true;
         mainHandler.removeCallbacksAndMessages(null);
         if (workerHandler != null) workerHandler.removeCallbacksAndMessages(null);
@@ -461,22 +521,17 @@ public final class FamilySessionMonitorService extends Service {
         mainHandler.post(() -> Toast.makeText(this, R.string.family_monitor_error, Toast.LENGTH_LONG).show());
     }
 
-    private Notification buildNotification() {
-        FamilyProfileStore.Snapshot snapshot = store.snapshot(LocalDate.now(ZoneId.systemDefault()));
-        String title = getString(R.string.family_monitor_notification_title);
-        String profile = snapshot.sessionProfile == FamilyProfileStore.Profile.ADULT
-                ? getString(R.string.family_profile_adult)
-                : snapshot.sessionProfile == FamilyProfileStore.Profile.XBOX
-                    ? getString(R.string.family_profile_xbox) : getString(R.string.family_profile_child);
-        String text = getString(R.string.family_monitor_notification_text, profile);
+    private Notification buildNotification(int profileLabel) {
         Intent home = new Intent(this, MainActivity.class).setAction(Intent.ACTION_MAIN)
                 .addCategory(Intent.CATEGORY_HOME)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         PendingIntent pending = PendingIntent.getActivity(this, 2404, home,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID);
+        if (profileLabel != 0) builder.setContentText(
+                getString(R.string.family_monitor_notification_text, getString(profileLabel)));
         return builder.setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
-                .setContentTitle(title).setContentText(text).setContentIntent(pending)
+                .setContentTitle(getString(R.string.family_monitor_notification_title)).setContentIntent(pending)
                 .setOngoing(true).setCategory(Notification.CATEGORY_SERVICE).build();
     }
 
@@ -487,15 +542,19 @@ public final class FamilySessionMonitorService extends Service {
     }
 
     private void stopMonitor() {
-        if (Looper.myLooper() != Looper.getMainLooper()) {
-            mainHandler.post(this::stopMonitor);
-            return;
-        }
+        mainHandler.post(() -> {
+            // A worker's idle result cannot stop a new session started in the meantime.
+            if (!store.isEnabled() || !store.hasPendingSession()) stopDeliveredStart();
+        });
+    }
+
+    private void stopDeliveredStart() {
+        // The system rejects an older start ID if a more recent start is still queued.
+        // Leave removal of the foreground notification to service teardown.
+        if (!stopSelfResult(lastStartId)) return;
         finishing = true;
         mainHandler.removeCallbacksAndMessages(null);
         if (workerHandler != null) workerHandler.removeCallbacksAndMessages(null);
-        stopForeground(true);
-        stopSelf();
     }
 
     private void schedulePoll() {

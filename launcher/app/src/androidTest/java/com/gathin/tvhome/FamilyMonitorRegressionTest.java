@@ -100,9 +100,11 @@ public final class FamilyMonitorRegressionTest {
 
     @After public void tearDown() throws Exception {
         try {
-            if (target != null && monitorIntent != null) target.stopService(monitorIntent);
+            if (target != null && monitorIntent != null) {
+                InstrumentationRegistry.getInstrumentation().runOnMainSync(FamilySessionMonitorService::requestStop);
+            }
             if (settingsOpened) {
-                InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+                runShell("input keyevent " + KeyEvent.KEYCODE_BACK);
                 InstrumentationRegistry.getInstrumentation().waitForIdleSync();
             }
             if (activity != null) {
@@ -191,7 +193,9 @@ public final class FamilyMonitorRegressionTest {
         settingsOpened = true;
         waitForBooleanField("familyActivityResumed", false, 5_000L);
 
-        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+        // The active window belongs to the system Settings app; Instrumentation cannot
+        // inject into that window on Android 9.
+        runShell("input keyevent " + KeyEvent.KEYCODE_BACK);
         settingsOpened = false;
         waitForBooleanField("familyActivityResumed", true, 5_000L);
         awaitVisibleText(target.getString(R.string.family_select_profile));
@@ -250,8 +254,14 @@ public final class FamilyMonitorRegressionTest {
         waitForSessionScreenState(store, now.toLocalDate(), false, 5_000L);
         runShell("input keyevent " + KeyEvent.KEYCODE_WAKEUP);
         waitForInteractive(power, true, 10_000L);
-        activity = waitForResumedMainActivity(5_000L);
-        assertEquals("The service returns to Home after the genuine wake, requiring Adult re-entry",
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            // Android 10+ can block a foreground service's background Activity launch.
+            // Require the persisted wake lockout, then exercise the user's Home return.
+            assertTrue(store.snapshot(now.toLocalDate()).mustReturnHome);
+            runShell("am start -n " + target.getPackageName() + "/.MainActivity");
+        }
+        activity = waitForResumedMainActivity(10_000L);
+        assertEquals("After genuine wake, the launcher must require Adult re-entry",
                 null, field(activity, "activeFamilyProfile", FamilyTimePolicy.Profile.class));
     }
 
@@ -295,6 +305,124 @@ public final class FamilyMonitorRegressionTest {
                 android.view.View.GONE, warning.visibility());
     }
 
+    @Test public void foregroundStartThenImmediateStopKeepsProcessAlive() throws Exception {
+        seedInterruptedSession(FamilyProfileStore.Profile.CHILD_TV, false);
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
+            FamilySessionMonitorService.startForLaunch(target, R.string.family_profile_child,
+                    ready -> { throw new AssertionError("Cancelled start must not dispatch an app"); });
+            FamilySessionMonitorService.requestStop();
+        });
+        assertLauncherSurvivesServiceStartup();
+        assertMonitorStopped();
+    }
+
+    @Test public void foregroundStartWithSessionRemovedBeforeDeliveryKeepsProcessAlive() throws Exception {
+        FamilyProfileStore store = seedInterruptedSession(FamilyProfileStore.Profile.CHILD_TV, false);
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
+            target.startForegroundService(monitorIntent);
+            ZonedDateTime now = ZonedDateTime.now(ZoneId.systemDefault());
+            assertTrue(store.finishSession(now.toLocalDate(), now.toInstant().toEpochMilli(),
+                    SystemClock.elapsedRealtime(), SystemClock.uptimeMillis()).saved);
+            assertFalse(store.hasPendingSession());
+        });
+        assertLauncherSurvivesServiceStartup();
+        assertMonitorStopped();
+    }
+
+    @Test public void foregroundStartWithStopActionKeepsProcessAlive() throws Exception {
+        seedInterruptedSession(FamilyProfileStore.Profile.XBOX, false);
+        target.startForegroundService(new Intent(monitorIntent).setAction(FamilySessionMonitorService.ACTION_STOP));
+        assertLauncherSurvivesServiceStartup();
+        assertMonitorStopped();
+    }
+
+    @Test public void coldLauncherWithInterruptedAdultSessionShowsSelector() throws Exception {
+        seedInterruptedSession(FamilyProfileStore.Profile.ADULT, true);
+        setUsageAccessMode("allow");
+        launchMainActivity();
+        assertLauncherSurvivesServiceStartup();
+    }
+
+    @Test public void pendingLaunchWaitsForForegroundAndFailsClosedWithoutUsageAccess() throws Exception {
+        seedInterruptedSession(FamilyProfileStore.Profile.CHILD_TV, false);
+        setUsageAccessMode("ignore");
+        assertFalse(FamilyUsageAccess.isGranted(target));
+        assertMonitorLaunchReadiness(false);
+        assertMonitorStopped();
+
+        setUsageAccessMode("allow");
+        assertMonitorLaunchReadiness(true);
+        assertTrue("The launch callback must be delivered only after foreground promotion",
+                runShell("dumpsys activity services " + target.getPackageName()).contains("isForeground=true"));
+    }
+
+    private void assertMonitorLaunchReadiness(boolean expected) throws Exception {
+        java.util.concurrent.CompletableFuture<Boolean> result = new java.util.concurrent.CompletableFuture<>();
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(() ->
+                FamilySessionMonitorService.startForLaunch(target, R.string.family_profile_child, result::complete));
+        assertEquals(expected, result.get(5, java.util.concurrent.TimeUnit.SECONDS));
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+    }
+
+    @Test public void coldLauncherWithInterruptedChildSessionShowsSelector() throws Exception {
+        assertColdLauncherWithAmbiguousSession(FamilyProfileStore.Profile.CHILD_TV);
+    }
+
+    @Test public void coldLauncherWithInterruptedXboxSessionShowsSelector() throws Exception {
+        assertColdLauncherWithAmbiguousSession(FamilyProfileStore.Profile.XBOX);
+    }
+
+    private void assertColdLauncherWithAmbiguousSession(FamilyProfileStore.Profile profile) throws Exception {
+        FamilyProfileStore store = seedInterruptedSession(profile, true);
+        setUsageAccessMode("allow");
+        launchMainActivity();
+        assertLauncherSurvivesServiceStartup();
+        FamilyProfileStore.Snapshot snapshot = store.snapshot(LocalDate.now(ZoneId.systemDefault()));
+        assertTrue("Unverifiable usage must remain pending for authenticated review", snapshot.sessionPending);
+        assertTrue("The launcher must continue to flag uncertain time", snapshot.clockUncertain);
+        assertEquals(profile, snapshot.sessionProfile);
+    }
+
+    private FamilyProfileStore seedInterruptedSession(FamilyProfileStore.Profile profile, boolean ambiguous)
+            throws Exception {
+        FamilyProfileStore store = new FamilyProfileStore(familyFile);
+        ZonedDateTime now = ZonedDateTime.now(ZoneId.systemDefault());
+        long wall = now.toInstant().toEpochMilli();
+        long elapsed = SystemClock.elapsedRealtime();
+        long uptime = SystemClock.uptimeMillis();
+        assertTrue(store.observeClock(wall, elapsed, now.toLocalDate(), ZoneId.systemDefault().getId(), true));
+        assertTrue(store.startSession(profile, "synthetic.tv.app", now.toLocalDate(), wall, elapsed,
+                uptime, true));
+        if (ambiguous) {
+            assertTrue(store.setSessionForeground(true, "synthetic.tv.app", now.toLocalDate(),
+                    wall, elapsed, uptime).saved);
+            // Persist greater monotonic values than the current boot can have observed.
+            Properties values = new Properties();
+            try (FileInputStream input = new FileInputStream(familyFile)) { values.load(input); }
+            for (String key : values.stringPropertyNames()) {
+                if (key.startsWith("session_") && (key.endsWith("_elapsed_ms") || key.endsWith("_uptime_ms"))) {
+                    values.setProperty(key, Long.toString(Long.MAX_VALUE / 2));
+                }
+            }
+            try (FileOutputStream output = new FileOutputStream(familyFile)) {
+                values.store(output, "synthetic interrupted session from a previous boot");
+            }
+        }
+        return store;
+    }
+
+    private void assertMonitorStopped() throws IOException {
+        assertFalse("A cancelled monitor must not stay running",
+                runShell("dumpsys activity services " + target.getPackageName())
+                        .contains("/.FamilySessionMonitorService}"));
+    }
+
+    private void assertLauncherSurvivesServiceStartup() throws Exception {
+        // Exceed Android 9's foreground promotion deadline. A fatal process exit aborts the runner.
+        SystemClock.sleep(6_000L);
+        if (activity == null) launchMainActivity();
+        awaitVisibleText(target.getString(R.string.family_select_profile));
+    }
     private void authenticateAdult() throws Exception {
         launchMainActivity();
         awaitVisibleText(target.getString(R.string.family_select_profile));
