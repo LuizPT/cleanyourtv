@@ -307,4 +307,18 @@
         <item quantity="many">Foram adicionados %1$d minutos.</item>
         <item quantity="other">Foram adicionados %1$d minutos.</item>
     </plurals>
+    <string name="family_review_session">Rever sessão interrompida</string>
+    <string name="family_review_summary">%1$s · Último registo em %2$s · Tempo registado %3$s</string>
+    <string name="family_review_unknown">Não foi possível determinar a utilização adicional.</string>
+    <string name="family_review_no_use">Não houve utilização adicional</string>
+    <string name="family_review_later">Rever mais tarde</string>
+    <string name="family_usage_correct">Corrigir tempo utilizado</string>
+    <string name="family_usage_correct_today">Corrigir tempo utilizado hoje</string>
+    <string name="family_usage_breakdown">Registado: %1$s · Ajuste do Adulto: %2$s</string>
+    <string name="family_usage_adjust_hint">Usa as setas esquerda e direita para alterar o valor selecionado.</string>
+    <string name="family_usage_day">Dia: %1$s</string>
+    <string name="family_usage_additional_minutes">Minutos adicionais: %1$d</string>
+    <string name="family_usage_total_minutes">Total de minutos utilizados: %1$d</string>
+    <string name="family_usage_save_failed">Não foi possível guardar. Verifica a hora e o acesso Adulto e volta a abrir este ecrã.</string>
+    <string name="family_usage_history_adjusted">%1$s (ajuste %2$s)</string>
 </resources>

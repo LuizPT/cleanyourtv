@@ -2,6 +2,8 @@ package com.gathin.tvhome;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import org.junit.Rule;
@@ -318,15 +320,17 @@ public class FamilyProfileStoreTest {
         assertTrue(recovered.mustReturnHome);
         assertEquals(0L, recovered.childUsedMs);
 
-        assertTrue("Adult recovery may close an ambiguous session only after reserving its possible use",
-                store().recoverInterruptedSession(startWall + 60_000L, 1_000L, 1_000L,
-                        day, "Europe/Lisbon", true));
-        FamilyProfileStore.Snapshot adultRecovered = store().snapshot(day);
-        assertFalse(adultRecovered.sessionPending);
-        assertTrue(adultRecovered.clockUncertain);
-        assertEquals("The possible use cannot create free minutes after a reboot",
-                adultRecovered.childSchedule.budgetMs, adultRecovered.childUsedMs);
-        assertEquals(0L, adultRecovered.remainingMs(FamilyProfileStore.Profile.CHILD_TV, day));
+        assertFalse(store().reconcileForLauncher(startWall + 60_000L, 1_000L, 1_000L,
+                day, "Europe/Lisbon"));
+        FamilyProfileStore.Snapshot review = store().snapshot(day);
+        assertFalse(review.sessionPending);
+        assertTrue(review.clockUncertain);
+        assertNotNull(review.childReview);
+        assertEquals(0L, review.childUsedMs);
+        assertTrue(store().confirmClock(startWall + 60_000L, 1_000L, day, "Europe/Lisbon"));
+        assertNotNull(store().snapshot(day).childReview);
+        assertTrue(store().resolveSessionReview(review.childReview, day, day, 0, true));
+        assertNull(store().snapshot(day).childReview);
     }
 
     @Test public void adultRecoveryKeepsDamagedFamilyFileAndDisablesOnlyFamilyEdition() throws Exception {
@@ -354,6 +358,97 @@ public class FamilyProfileStoreTest {
                 new String(Files.readAllBytes(backup.toPath()), java.nio.charset.StandardCharsets.UTF_8));
     }
 
+    @Test public void priorDayScreenOffReviewPreservesBalancesAndAllowsOnlyOtherProfile() {
+        LocalDate yesterday = LocalDate.of(2026, 11, 26), today = yesterday.plusDays(1);
+        long wall = wall(yesterday, 21, 30), elapsed = 1_000_000L;
+        FamilyProfileStore state = store();
+        assertTrue(state.startSession(FamilyProfileStore.Profile.CHILD_TV, yesterday, wall, elapsed, elapsed, false));
+        long resumed = wall(today, 12, 0);
+        assertFalse(state.reconcileForLauncher(resumed, 5_000L, 5_000L, today, LISBON.getId()));
+        FamilyProfileStore.SessionReview review = store().snapshot(today).childReview;
+        assertNotNull(review);
+        assertEquals(yesterday, review.day);
+        assertEquals(0L, store().snapshot(today).childUsedMs);
+        assertEquals(0L, store().snapshot(yesterday).childUsedMs);
+        assertFalse(state.startSession(FamilyProfileStore.Profile.XBOX, today, resumed, 5_000L, 5_000L, true));
+        assertTrue(state.observeClockAutomatically(resumed + 16_000L, 21_000L, today, LISBON.getId(), true));
+        assertFalse(state.startSession(FamilyProfileStore.Profile.CHILD_TV, today, resumed + 16_000L,
+                21_000L, 21_000L, true));
+        assertTrue(state.startSession(FamilyProfileStore.Profile.XBOX, today, resumed + 16_000L,
+                21_000L, 21_000L, true));
+        assertEquals(0L, store().snapshot(today).xboxUsedMs);
+    }
+
+    @Test public void reviewRequiresAuthenticationAndDebitsSelectedDayExactlyOnce() {
+        LocalDate yesterday = LocalDate.of(2026, 11, 26), today = yesterday.plusDays(1);
+        long wall = wall(yesterday, 21, 30), elapsed = 1_000_000L;
+        FamilyProfileStore state = store();
+        assertTrue(state.startSession(FamilyProfileStore.Profile.CHILD_TV, yesterday, wall, elapsed, elapsed, true));
+        markAppForeground(state, yesterday, wall, elapsed);
+        assertTrue(state.recordSession(yesterday, wall + 180_000L, elapsed + 180_000L, elapsed + 180_000L).saved);
+        long now = wall(today, 12, 0);
+        assertFalse(state.reconcileForLauncher(now, 1_000L, 1_000L, today, LISBON.getId()));
+        FamilyProfileStore.SessionReview review = store().snapshot(today).childReview;
+        assertTrue(state.confirmClock(now, 1_000L, today));
+        assertFalse(state.resolveSessionReview(review, yesterday, today, 7, false));
+        assertFalse(state.resolveSessionReview(review, today.plusDays(1), today, 7, true));
+        assertTrue(state.resolveSessionReview(review, yesterday, today, 7, true));
+        assertFalse(store().resolveSessionReview(review, yesterday, today, 7, true));
+        assertEquals(180_000L, store().recordedUsage(FamilyProfileStore.Profile.CHILD_TV, yesterday));
+        assertEquals(600_000L, store().snapshot(yesterday).childUsedMs);
+        assertEquals(420_000L, store().snapshot(yesterday).childAdjustmentMs);
+        assertEquals(0L, store().snapshot(today).childUsedMs);
+        assertEquals(0L, store().snapshot(yesterday).xboxUsedMs);
+        assertNull(store().snapshot(today).childReview);
+    }
+
+    @Test public void authenticatedCorrectionPreservesLegacyRecordedUsageAndFutureTicks() throws Exception {
+        LocalDate day = LocalDate.of(2026, 11, 27);
+        Properties legacy = new Properties();
+        legacy.setProperty("used.child_tv." + day, "3600000");
+        legacy.setProperty("used.xbox." + day, "660000");
+        writeProperties(legacy);
+        FamilyProfileStore state = store();
+        assertFalse(state.correctUsageToday(FamilyProfileStore.Profile.CHILD_TV, day, 12, false));
+        assertTrue(state.correctUsageToday(FamilyProfileStore.Profile.CHILD_TV, day, 12, true));
+        assertTrue(state.correctUsageToday(FamilyProfileStore.Profile.CHILD_TV, day, 12, true));
+        assertEquals(3_600_000L, store().recordedUsage(FamilyProfileStore.Profile.CHILD_TV, day));
+        assertEquals(720_000L, store().snapshot(day).childUsedMs);
+        assertEquals(-2_880_000L, store().snapshot(day).childAdjustmentMs);
+        assertEquals(660_000L, store().snapshot(day).xboxUsedMs);
+        long now = wall(day, 12, 0), elapsed = 1_000_000L;
+        assertTrue(state.startSession(FamilyProfileStore.Profile.CHILD_TV, day, now, elapsed, elapsed, true));
+        markAppForeground(state, day, now, elapsed);
+        assertFalse(state.correctUsageToday(FamilyProfileStore.Profile.CHILD_TV, day, 0, true));
+        assertTrue(state.finishSession(day, now + 60_000L, elapsed + 60_000L, elapsed + 60_000L).saved);
+        assertEquals(780_000L, store().snapshot(day).childUsedMs);
+        assertEquals(2_820_000L, store().snapshot(day).remainingMs(FamilyProfileStore.Profile.CHILD_TV, day));
+    }
+
+    @Test public void clockJumpCannotBeClearedByReviewOrByUsingAdultProfile() {
+        LocalDate day = LocalDate.of(2026, 11, 26);
+        long wall = wall(day, 12, 0), elapsed = 1_000_000L;
+        FamilyProfileStore state = store();
+        assertTrue(state.startSession(FamilyProfileStore.Profile.XBOX, day, wall, elapsed, elapsed, true));
+        markAppForeground(state, day, wall, elapsed);
+        long jump = wall + 86_400_000L;
+        LocalDate today = day.plusDays(1);
+        assertFalse(state.reconcileForLauncher(jump, elapsed + 10_000L, elapsed + 10_000L,
+                today, LISBON.getId()));
+        FamilyProfileStore.Snapshot snapshot = store().snapshot(today);
+        assertNotNull(snapshot.xboxReview);
+        assertFalse(state.resolveSessionReview(snapshot.xboxReview, today, today, 1, true));
+        assertTrue(state.resolveSessionReview(snapshot.xboxReview, today, today, 0, true));
+        assertFalse(state.observeClockAutomatically(jump + 20_000L, elapsed + 30_000L,
+                today, LISBON.getId(), true, true));
+        assertTrue(state.startSession(FamilyProfileStore.Profile.ADULT, today,
+                jump + 20_000L, elapsed + 30_000L, elapsed + 30_000L, true));
+        assertTrue(state.finishSession(today, jump + 30_000L, elapsed + 40_000L, elapsed + 40_000L).saved);
+        assertTrue(store().snapshot(today).clockUncertain);
+        assertEquals(0L, store().snapshot(today).xboxUsedMs);
+        assertEquals(0L, store().snapshot(today).childUsedMs);
+    }
+
     @Test public void safeInterruptedSessionReconcilesWithoutAdultAndPreservesPriorUsage() {
         LocalDate day = LocalDate.of(2026, 10, 23);
         long startWall = wall(day, 12, 0);
@@ -363,9 +458,9 @@ public class FamilyProfileStoreTest {
         markAppForeground(state, day, startWall, 900_000L);
 
         FamilyProfileStore reopened = store();
-        assertTrue(reopened.recoverInterruptedSession(startWall + 20 * 60_000L,
+        assertTrue(reopened.reconcileForLauncher(startWall + 20 * 60_000L,
                 900_000L + 20 * 60_000L, 900_000L + 2 * 60_000L,
-                day, "Europe/Lisbon", false));
+                day, "Europe/Lisbon"));
         FamilyProfileStore.Snapshot snapshot = reopened.snapshot(day);
         assertFalse(snapshot.sessionPending);
         assertFalse(snapshot.clockUncertain);
@@ -707,7 +802,7 @@ public class FamilyProfileStoreTest {
         assertEquals(0L, store().snapshot(day.plusDays(1)).childUsedMs);
     }
 
-    @Test public void manualDateJumpDuringLegacyMigrationReservesBothProfilesBeforeRecovery() throws Exception {
+    @Test public void manualDateJumpDuringLegacyMigrationRequiresClockConfirmationWithoutDebits() throws Exception {
         LocalDate day = LocalDate.of(2026, 11, 4);
         long firstWall = wall(day, 12, 0);
         long firstElapsed = 110_000_000L;
@@ -728,13 +823,14 @@ public class FamilyProfileStoreTest {
         long jumpElapsed = firstElapsed + 40_000L;
         assertFalse("A manual date jump cannot clear the legacy marker immediately",
                 state.observeClockAutomatically(jumpWall, jumpElapsed, jumpedDay, "Europe/Lisbon", false));
-        assertTrue("If the parent cannot distinguish the old date, recovery spends the current-day quota",
-                state.observeClockAutomatically(jumpWall + 20_000L, jumpElapsed + 20_000L,
-                        jumpedDay, "Europe/Lisbon", false));
+        assertFalse(state.observeClockAutomatically(jumpWall + 20_000L, jumpElapsed + 20_000L,
+                jumpedDay, "Europe/Lisbon", false));
+        assertTrue(store().snapshot(jumpedDay).clockUncertain);
+        assertTrue(state.confirmClock(jumpWall + 20_000L, jumpElapsed + 20_000L, jumpedDay));
         FamilyProfileStore.Snapshot recovered = store().snapshot(jumpedDay);
         assertFalse(recovered.clockUncertain);
-        assertEquals(recovered.childSchedule.budgetMs, recovered.childUsedMs);
-        assertEquals(recovered.xboxSchedule.budgetMs, recovered.xboxUsedMs);
+        assertEquals(0L, recovered.childUsedMs);
+        assertEquals(0L, recovered.xboxUsedMs);
     }
 
     @Test public void stableAutomaticTimeClearsKnownClockAdjustmentWithoutChangingUsage() {
@@ -1187,9 +1283,9 @@ public class FamilyProfileStoreTest {
         assertTrue(store().snapshot(day).sessionDiagnostic);
 
         FamilyProfileStore reopened = store();
-        assertTrue(reopened.recoverInterruptedSession(wall + 3 * FamilyTimePolicy.MINUTE_MS,
+        assertTrue(reopened.reconcileForLauncher(wall + 3 * FamilyTimePolicy.MINUTE_MS,
                 elapsed + 3 * FamilyTimePolicy.MINUTE_MS, elapsed + 3 * FamilyTimePolicy.MINUTE_MS,
-                day, "Europe/Lisbon", false));
+                day, "Europe/Lisbon"));
         FamilyProfileStore.Snapshot recovered = store().snapshot(day);
         assertFalse(recovered.sessionPending);
         assertFalse(recovered.sessionDiagnostic);

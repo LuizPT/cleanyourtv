@@ -210,7 +210,8 @@ public final class FamilySessionMonitorService extends Service {
         }
         if (launch != null) {
             FamilyProfileStore.Snapshot snapshot = store.snapshot(LocalDate.now(ZoneId.systemDefault()));
-            if (store.hasStorageError() || snapshot.clockUncertain || snapshot.mustReturnHome
+            if (store.hasStorageError() || (snapshot.clockUncertain && shouldPollForeground(snapshot.sessionProfile))
+                    || snapshot.mustReturnHome
                     || !FamilyUsageAccess.isGranted(this)
                     || getSystemService(UsageStatsManager.class) == null) {
                 stopDeliveredStart();

@@ -109,6 +109,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     private String familyManagementFocusCard = "child";
     private FamilyTimePolicy.Profile activeFamilyProfile;
     private boolean familyActivityResumed;
+    private boolean familyUsageManagementAuthorized;
     private boolean familySelectorShowing;
     private Dialog familySelectorDialog;
     private boolean familyScreenReceiverRegistered;
@@ -294,6 +295,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
                 System.currentTimeMillis(), SystemClock.elapsedRealtime(), SystemClock.uptimeMillis());
         handleFamilyUsageUpdate(update);
         if (!on) {
+            familyUsageManagementAuthorized = false;
             setActiveFamilyProfile(null);
         } else if (familyActivityResumed) {
             handler.postDelayed(this::maybeShowFamilyProfileSelector, 350L);
@@ -2241,8 +2243,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     }
 
     private int familyClockWarningResource(FamilyProfileStore.Snapshot snapshot) {
-        if (snapshot != null && (snapshot.sessionPending
-                || snapshot.clockIssue == FamilyProfileStore.ClockIssue.SESSION_UNRECONCILED)) {
+        if (snapshot != null && snapshot.sessionPending) {
             return R.string.family_session_recovery;
         }
         if (snapshot != null && snapshot.clockIssue == FamilyProfileStore.ClockIssue.LEGACY_V22) {
@@ -2301,6 +2302,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
 
     private void setActiveFamilyProfile(FamilyTimePolicy.Profile profile, boolean refreshApps) {
         if (activeFamilyProfile == profile) return;
+        if (activeFamilyProfile == FamilyTimePolicy.Profile.ADULT) familyUsageManagementAuthorized = false;
         if (profile != null) familyScreenTransitions.reset();
         if (profile == null || profile == FamilyTimePolicy.Profile.ADULT) {
             diagnosticMinutesNextLaunch = 0;
@@ -2412,7 +2414,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
             return false;
         }
         FamilyProfileStore.Snapshot snapshot = familyStore.snapshot(day);
-        if (snapshot.sessionPending) {
+        if (snapshot.sessionPending || snapshot.review(storedProfile(activeFamilyProfile)) != null) {
             showFamilyDecision(FamilyAccessPolicy.Reason.SESSION_PENDING);
             return false;
         }
@@ -2477,10 +2479,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
             return false;
         }
         if (activeFamilyProfile == null) return false;
-        FamilyProfileStore.Profile profile = activeFamilyProfile == FamilyTimePolicy.Profile.ADULT
-                ? FamilyProfileStore.Profile.ADULT
-                : activeFamilyProfile == FamilyTimePolicy.Profile.XBOX
-                    ? FamilyProfileStore.Profile.XBOX : FamilyProfileStore.Profile.CHILD_TV;
+        FamilyProfileStore.Profile profile = storedProfile(activeFamilyProfile);
         ZonedDateTime now = familyNow();
         boolean diagnostic = diagnosticMinutesNextLaunch > 0;
         boolean saved = diagnostic
@@ -2564,7 +2563,9 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         }
         FamilyProfileStore.Snapshot snapshot = familyStore.snapshot(day);
         boolean xbox = activeFamilyProfile == FamilyTimePolicy.Profile.XBOX;
-        FamilyAccessPolicy.Decision decision = FamilyAccessPolicy.evaluate(activeFamilyProfile,
+        FamilyAccessPolicy.Decision decision = snapshot.review(storedProfile(activeFamilyProfile)) != null
+                ? FamilyAccessPolicy.blocked(FamilyAccessPolicy.Reason.SESSION_PENDING)
+                : FamilyAccessPolicy.evaluate(activeFamilyProfile,
                 xbox ? FamilyAccessPolicy.Target.PASSTHROUGH_INPUT : FamilyAccessPolicy.Target.APP,
                 xbox ? snapshot.xboxInputId : null, snapshot.xboxInputId, now,
                 xbox ? snapshot.xboxUsedMs : snapshot.childUsedMs,
@@ -2755,7 +2756,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         familySelectorClockWarning.setVisibility(snapshot.clockUncertain ? View.VISIBLE : View.GONE);
         boolean usageAccess = FamilyUsageAccess.isGranted(this);
         familySelectorMonitorWarning.setVisibility(!usageAccess ? View.VISIBLE : View.GONE);
-        familySelectorSessionWarning.setVisibility(usageAccess && snapshot.sessionPending
+        familySelectorSessionWarning.setVisibility(usageAccess && (snapshot.sessionPending || snapshot.needsReview())
                 ? View.VISIBLE : View.GONE);
 
         boolean adultPin = launcherState.hasParentalCredential() && !launcherState.hasStorageError();
@@ -3000,7 +3001,8 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         if (familySelectorMonitorWarning != null) familySelectorMonitorWarning.setVisibility(
                 FamilyUsageAccess.isGranted(this) ? View.GONE : View.VISIBLE);
         if (familySelectorSessionWarning != null) familySelectorSessionWarning.setVisibility(
-                FamilyUsageAccess.isGranted(this) && snapshot.sessionPending ? View.VISIBLE : View.GONE);
+                FamilyUsageAccess.isGranted(this) && (snapshot.sessionPending || snapshot.needsReview())
+                        ? View.VISIBLE : View.GONE);
         if (familySelectorCredentialWarning != null) familySelectorCredentialWarning.setVisibility(
                 hasCredential ? View.GONE : View.VISIBLE);
         if (focused != null && (!focused.isFocusable() || !focused.isEnabled())) {
@@ -3035,8 +3037,9 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         scheduleFamilyClockRecovery(snapshot, familyToday());
         refreshFamilyProfileSelectorViews();
         updateFamilyStatus();
-        if (snapshot.clockUncertain || snapshot.sessionPending) {
-            Toast.makeText(this, familyClockWarningResource(snapshot), Toast.LENGTH_SHORT).show();
+        if (snapshot.clockUncertain || snapshot.sessionPending || snapshot.needsReview()) {
+            Toast.makeText(this, snapshot.clockUncertain ? familyClockWarningResource(snapshot)
+                    : R.string.family_session_recovery, Toast.LENGTH_SHORT).show();
         } else {
             Toast.makeText(this, R.string.family_updated, Toast.LENGTH_SHORT).show();
         }
@@ -3235,7 +3238,8 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         if (profile != FamilyTimePolicy.Profile.ADULT && !FamilyUsageAccess.isGranted(this)) {
             return FamilyAccessPolicy.blocked(FamilyAccessPolicy.Reason.MONITOR_REQUIRED);
         }
-        if (profile != FamilyTimePolicy.Profile.ADULT && snapshot.sessionPending) {
+        if (profile != FamilyTimePolicy.Profile.ADULT
+                && (snapshot.sessionPending || snapshot.review(storedProfile(profile)) != null)) {
             return FamilyAccessPolicy.blocked(FamilyAccessPolicy.Reason.SESSION_PENDING);
         }
         boolean xbox = profile == FamilyTimePolicy.Profile.XBOX;
@@ -3256,13 +3260,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     private void selectFamilyProfile(FamilyTimePolicy.Profile profile) {
         if (profile == FamilyTimePolicy.Profile.ADULT) {
             if (familyStore.hasPendingSession()) {
-                ZonedDateTime now = familyNow();
-                if (!familyStore.recoverInterruptedSession(now.toInstant().toEpochMilli(),
-                        SystemClock.elapsedRealtime(), SystemClock.uptimeMillis(), now.toLocalDate(),
-                        ZoneId.systemDefault().getId(), true)) {
-                    Toast.makeText(this, R.string.family_storage_error, Toast.LENGTH_LONG).show();
-                    return;
-                }
+                reconcileFamilyForLauncher();
                 FamilySessionMonitorService.requestStop();
             }
             if (!familyStore.clearReturnHomeOnWake()) {
@@ -3271,6 +3269,10 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
             }
             familyScreenTransitions.reset();
             setActiveFamilyProfile(profile);
+            FamilyProfileStore.Snapshot snapshot = familyStore.snapshot(familyToday());
+            FamilyProfileStore.SessionReview review = snapshot.childReview != null
+                    ? snapshot.childReview : snapshot.xboxReview;
+            if (review != null) showFamilySessionReview(review, () -> { });
             return;
         }
         LocalDate today = familyToday();
@@ -3403,7 +3405,12 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
             authenticate(getString(R.string.family_storage_recovery_title), this::showFamilyStorageRecovery);
             return;
         }
-        authenticate(getString(R.string.family_management), this::showFamilyManagementPanel);
+        Runnable open = () -> {
+            familyUsageManagementAuthorized = true;
+            showFamilyManagementPanel();
+        };
+        if (activeFamilyProfile == FamilyTimePolicy.Profile.ADULT) open.run();
+        else authenticate(getString(R.string.family_management), open);
     }
 
     private void showFamilyStorageRecovery() {
@@ -3745,6 +3752,148 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         section.addView(note, lp);
     }
 
+    private static FamilyProfileStore.Profile storedProfile(FamilyTimePolicy.Profile profile) {
+        return profile == FamilyTimePolicy.Profile.CHILD_TV ? FamilyProfileStore.Profile.CHILD_TV
+                : profile == FamilyTimePolicy.Profile.XBOX ? FamilyProfileStore.Profile.XBOX
+                : FamilyProfileStore.Profile.ADULT;
+    }
+
+    private int familyUsageProfileLabel(FamilyProfileStore.Profile profile) {
+        return profile == FamilyProfileStore.Profile.XBOX ? R.string.family_profile_xbox
+                : R.string.family_profile_child;
+    }
+
+    private boolean canAdjustFamilyUsage() {
+        return isScreenInteractive() && (familyUsageManagementAuthorized
+                || activeFamilyProfile == FamilyTimePolicy.Profile.ADULT);
+    }
+
+    private void addFamilyUsageActions(LinearLayout actions, Dialog parent, FamilyProfileStore.Profile profile,
+                                       FamilyProfileStore.Snapshot snapshot, Runnable reopen) {
+        LocalDate day = familyToday();
+        familyManagementDetailNote(actions, familyUsageBreakdown(profile, day,
+                profile == FamilyProfileStore.Profile.XBOX ? snapshot.xboxAdjustmentMs
+                        : snapshot.childAdjustmentMs), 0xFFD2DCEB);
+        Runnable done = () -> {
+            parent.dismiss();
+            reopen.run();
+        };
+        FamilyProfileStore.SessionReview review = snapshot.review(profile);
+        if (review != null) familyManagementDetailAction(actions, R.string.family_review_session,
+                () -> showFamilySessionReview(review, done));
+        familyManagementDetailAction(actions, R.string.family_usage_correct_today,
+                () -> showFamilyUsageEditor(profile, null, done));
+    }
+
+    private String familyUsageBreakdown(FamilyProfileStore.Profile profile, LocalDate day, long adjustment) {
+        return getString(R.string.family_usage_breakdown, durationText(familyStore.recordedUsage(profile, day)),
+                (adjustment < 0 ? "−" : "+") + durationText(Math.abs(adjustment)));
+    }
+
+    private String familyUsageDate(LocalDate day) {
+        return day.format(DateTimeFormatter.ofLocalizedDate(java.time.format.FormatStyle.SHORT));
+    }
+
+    private void showFamilySessionReview(FamilyProfileStore.SessionReview review, Runnable done) {
+        Dialog dialog = new Dialog(this);
+        LinearLayout panel = familyPanel();
+        panel.addView(familyText(R.string.family_review_session, 22, Color.WHITE));
+        familyManagementDetailNote(panel, getString(R.string.family_review_summary,
+                getString(familyUsageProfileLabel(review.profile)), familyUsageDate(review.day),
+                durationText(familyStore.recordedUsage(review.profile, review.day))), 0xFFD2DCEB);
+        familyManagementDetailNote(panel, getString(R.string.family_review_unknown), 0xFFD2DCEB);
+        addFamilyManagementAction(panel, R.string.family_review_no_use, () -> {
+            LocalDate today = familyToday();
+            if (!familyStore.resolveSessionReview(review, today, today, 0, canAdjustFamilyUsage())) {
+                Toast.makeText(this, R.string.family_usage_save_failed, Toast.LENGTH_SHORT).show();
+                return;
+            }
+            dialog.dismiss();
+            done.run();
+        });
+        addFamilyManagementAction(panel, R.string.family_usage_correct, () -> {
+            dialog.dismiss();
+            showFamilyUsageEditor(review.profile, review, done);
+        });
+        addFamilyManagementAction(panel, R.string.family_review_later, dialog::dismiss);
+        showFamilyUsageDialog(dialog, panel);
+    }
+
+    private void showFamilyUsageEditor(FamilyProfileStore.Profile profile,
+                                       FamilyProfileStore.SessionReview review, Runnable done) {
+        LocalDate today = familyToday();
+        FamilyProfileStore.Snapshot snapshot = observeFamilyClock(familyNow());
+        if (snapshot.clockUncertain || !canAdjustFamilyUsage()) {
+            Toast.makeText(this, R.string.family_usage_save_failed, Toast.LENGTH_LONG).show();
+            return;
+        }
+        boolean additional = review != null;
+        LocalDate earliest = additional && review.day.isBefore(today) ? review.day : today;
+        LocalDate[] date = {earliest};
+        long current = profile == FamilyProfileStore.Profile.XBOX ? snapshot.xboxUsedMs : snapshot.childUsedMs;
+        int[] minutes = {additional ? 0 : (int) Math.min(1440L, current / MINUTE_MS)};
+        Dialog dialog = new Dialog(this);
+        LinearLayout panel = familyPanel();
+        panel.addView(familyText(additional ? R.string.family_usage_correct : R.string.family_usage_correct_today,
+                22, Color.WHITE));
+        familyManagementDetailNote(panel, getString(familyUsageProfileLabel(profile)), 0xFFD2DCEB);
+        familyManagementDetailNote(panel, getString(R.string.family_usage_adjust_hint), 0xFFD2DCEB);
+        if (additional) {
+            addFamilyUsageStepper(panel, () -> getString(R.string.family_usage_day, familyUsageDate(date[0])),
+                    direction -> {
+                        LocalDate candidate = date[0].plusDays(direction);
+                        if (!candidate.isBefore(earliest) && !candidate.isAfter(today)) date[0] = candidate;
+                    });
+        }
+        addFamilyUsageStepper(panel, () -> getString(additional ? R.string.family_usage_additional_minutes
+                : R.string.family_usage_total_minutes, minutes[0]),
+                direction -> minutes[0] = Math.max(0, Math.min(1440, minutes[0] + direction)));
+        addFamilyManagementAction(panel, R.string.save, () -> {
+            ZonedDateTime now = familyNow();
+            boolean authorized = canAdjustFamilyUsage() && today.equals(now.toLocalDate())
+                    && !observeFamilyClock(now).clockUncertain;
+            boolean saved = additional
+                    ? familyStore.resolveSessionReview(review, date[0], today, minutes[0], authorized)
+                    : familyStore.correctUsageToday(profile, today, minutes[0], authorized);
+            if (!saved) {
+                Toast.makeText(this, R.string.family_usage_save_failed, Toast.LENGTH_LONG).show();
+                return;
+            }
+            dialog.dismiss();
+            done.run();
+        });
+        addFamilyManagementAction(panel, R.string.cancel, dialog::dismiss);
+        showFamilyUsageDialog(dialog, panel);
+    }
+
+    private void addFamilyUsageStepper(LinearLayout panel, java.util.function.Supplier<String> label,
+                                        java.util.function.IntConsumer change) {
+        TextView view = familyChoice(label.get(), true, () -> { });
+        view.setOnKeyListener((v, key, event) -> {
+            if (key != KeyEvent.KEYCODE_DPAD_LEFT && key != KeyEvent.KEYCODE_DPAD_RIGHT) return false;
+            if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                change.accept(key == KeyEvent.KEYCODE_DPAD_LEFT ? -1 : 1);
+                view.setText(label.get());
+            }
+            return true;
+        });
+        view.setOnClickListener(v -> {
+            change.accept(1);
+            view.setText(label.get());
+        });
+        panel.addView(view, familyChoiceLp());
+    }
+
+    private void showFamilyUsageDialog(Dialog dialog, LinearLayout panel) {
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setContentView(panel);
+        configureFamilyDialog(dialog, 0.68f);
+        dialog.show();
+        sizeFamilyDialog(dialog, 0.68f);
+        View first = firstFocusable(panel);
+        if (first != null) first.requestFocus();
+    }
+
     private void showFamilyChildManagementDetail() {
         LocalDate today = familyToday();
         FamilyProfileStore.Snapshot snapshot = familyStore.snapshot(today);
@@ -3765,6 +3914,8 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
                 });
                 familyManagementDetailAction(actions, R.string.family_add_time_child, () ->
                         chooseFamilyTimeExtension(dialog, FamilyProfileStore.Profile.CHILD_TV, today));
+                addFamilyUsageActions(actions, dialog, FamilyProfileStore.Profile.CHILD_TV, snapshot,
+                        this::showFamilyChildManagementDetail);
             }
         });
     }
@@ -3801,6 +3952,8 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
                 });
                 familyManagementDetailAction(actions, R.string.family_add_time_xbox, () ->
                         chooseFamilyTimeExtension(dialog, FamilyProfileStore.Profile.XBOX, today));
+                addFamilyUsageActions(actions, dialog, FamilyProfileStore.Profile.XBOX, snapshot,
+                        this::showFamilyXboxManagementDetail);
             }
         });
     }
@@ -4195,6 +4348,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         if (familyStore.hasStorageError()) return getString(R.string.family_protection_storage_error);
         if (!usageAccess) return getString(R.string.family_protection_limited);
         if (snapshot.clockUncertain) return getString(R.string.family_protection_clock_review);
+        if (snapshot.needsReview()) return getString(R.string.family_review_session);
         if (FamilyMonitorPolicy.isSessionStale(snapshot.sessionPending, snapshot.sessionQueryWallMs,
                 System.currentTimeMillis())) return getString(R.string.family_protection_monitor_stale);
         return getString(R.string.family_protection_ready);
@@ -4202,6 +4356,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
 
     private int familyReliabilityColor(FamilyProfileStore.Snapshot snapshot, boolean usageAccess) {
         return snapshot.enabled && !familyStore.hasStorageError() && usageAccess && !snapshot.clockUncertain
+                && !snapshot.needsReview()
                 && !FamilyMonitorPolicy.isSessionStale(snapshot.sessionPending, snapshot.sessionQueryWallMs,
                         System.currentTimeMillis())
                 ? 0xFF9FE2BE : 0xFFFFD180;
@@ -4299,6 +4454,8 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         LocalDate today = familyToday();
         Map<LocalDate, Long> child = familyStore.usageHistory(FamilyProfileStore.Profile.CHILD_TV, today, 7);
         Map<LocalDate, Long> xbox = familyStore.usageHistory(FamilyProfileStore.Profile.XBOX, today, 7);
+        Map<LocalDate, Long> childAdjustments = familyStore.usageHistory(FamilyProfileStore.Profile.CHILD_TV, today, 7, true);
+        Map<LocalDate, Long> xboxAdjustments = familyStore.usageHistory(FamilyProfileStore.Profile.XBOX, today, 7, true);
         if (familyStore.hasStorageError()) {
             Toast.makeText(this, R.string.family_storage_error, Toast.LENGTH_LONG).show();
             return;
@@ -4319,8 +4476,10 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         for (int offset = 6; offset >= 0; offset--) {
             LocalDate day = today.minusDays(offset);
             rows.addView(familyChoice(getString(R.string.family_statistics_day,
-                    day.format(labelFormat), durationText(child.getOrDefault(day, 0L)),
-                    durationText(xbox.getOrDefault(day, 0L))), true, () -> { }), familyChoiceLp());
+                    day.format(labelFormat), familyHistoryDuration(child.getOrDefault(day, 0L),
+                            childAdjustments.getOrDefault(day, 0L)),
+                    familyHistoryDuration(xbox.getOrDefault(day, 0L), xboxAdjustments.getOrDefault(day, 0L))),
+                    true, () -> { }), familyChoiceLp());
         }
         addFamilyManagementAction(panel, R.string.close, dialog::dismiss);
         dialog.setContentView(panel);
@@ -4332,6 +4491,12 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
 
     private void showFamilyScheduleChooser(Dialog managementParent) {
         showFamilySchedulePage(null, managementParent);
+    }
+
+    private String familyHistoryDuration(long used, long adjustment) {
+        if (adjustment == 0) return durationText(used);
+        return getString(R.string.family_usage_history_adjusted, durationText(used),
+                (adjustment < 0 ? "−" : "+") + durationText(Math.abs(adjustment)));
     }
 
     private void showFamilySchedulePage(FamilyProfileStore.Profile profile, Dialog managementParent) {

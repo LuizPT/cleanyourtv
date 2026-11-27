@@ -372,15 +372,42 @@ public final class FamilyMonitorRegressionTest {
         assertColdLauncherWithAmbiguousSession(FamilyProfileStore.Profile.XBOX);
     }
 
+    @Test public void sameBootMidnightAndExtendedSuspensionPreserveMeasuredUse() {
+        FamilyProfileStore store = new FamilyProfileStore(familyFile);
+        ZoneId zone = ZoneId.systemDefault();
+        LocalDate first = LocalDate.of(2026, 11, 23);
+        LocalDate second = first.plusDays(1);
+        LocalDate resumed = second.plusDays(3);
+        long start = first.atTime(23, 57).atZone(zone).toInstant().toEpochMilli();
+        long elapsed = 800_000L;
+        assertTrue(store.setSchedule(FamilyProfileStore.Profile.CHILD_TV, first.getDayOfWeek(), 0, 1440, 60));
+        assertTrue(store.setSchedule(FamilyProfileStore.Profile.CHILD_TV, second.getDayOfWeek(), 0, 1440, 60));
+        assertTrue(store.startSession(FamilyProfileStore.Profile.CHILD_TV, "synthetic.test",
+                first, start, elapsed, elapsed, true));
+        assertTrue(store.setSessionForeground(true, "synthetic.test", first, start, elapsed, elapsed).saved);
+        long offWall = start + 360_000L, offElapsed = elapsed + 360_000L;
+        assertTrue(store.setSessionScreenOn(false, second, offWall, offElapsed, offElapsed).saved);
+        long wakeWall = resumed.atTime(14, 0).atZone(zone).toInstant().toEpochMilli();
+        assertTrue(store.reconcileForLauncher(wakeWall, offElapsed + wakeWall - offWall, offElapsed,
+                resumed, zone.getId()));
+        assertEquals(180_000L, store.snapshot(first).childUsedMs);
+        assertEquals(180_000L, store.snapshot(second).childUsedMs);
+        assertEquals(0L, store.snapshot(resumed).childUsedMs);
+        assertFalse(store.snapshot(resumed).needsReview());
+    }
+
     private void assertColdLauncherWithAmbiguousSession(FamilyProfileStore.Profile profile) throws Exception {
         FamilyProfileStore store = seedInterruptedSession(profile, true);
         setUsageAccessMode("allow");
         launchMainActivity();
         assertLauncherSurvivesServiceStartup();
         FamilyProfileStore.Snapshot snapshot = store.snapshot(LocalDate.now(ZoneId.systemDefault()));
-        assertTrue("Unverifiable usage must remain pending for authenticated review", snapshot.sessionPending);
-        assertTrue("The launcher must continue to flag uncertain time", snapshot.clockUncertain);
-        assertEquals(profile, snapshot.sessionProfile);
+        assertFalse("An old session must never keep the service alive on the selector", snapshot.sessionPending);
+        assertNotNull("Unverifiable usage remains pending for the affected profile", snapshot.review(profile));
+        assertEquals(profile, snapshot.review(profile).profile);
+        assertEquals(0L, snapshot.childUsedMs);
+        assertEquals(0L, snapshot.xboxUsedMs);
+        assertMonitorStopped();
     }
 
     private FamilyProfileStore seedInterruptedSession(FamilyProfileStore.Profile profile, boolean ambiguous)

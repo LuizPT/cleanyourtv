@@ -46,6 +46,7 @@ final class FamilyProfileStore {
     private static final String SESSION_STARTED_WALL = "session_started_wall_ms";
     private static final String SESSION_CURSOR_WALL = "session_cursor_wall_ms";
     private static final String SESSION_QUERY_WALL = "session_query_wall_ms";
+    private static final String SESSION_INTERRUPTED = "session_interrupted";
     private static final String SESSION_DIAGNOSTIC = "session_diagnostic";
     private static final String SESSION_DIAGNOSTIC_LIMIT = "session_diagnostic_limit_ms";
     private static final String SESSION_DIAGNOSTIC_USED = "session_diagnostic_used_ms";
@@ -63,6 +64,18 @@ final class FamilyProfileStore {
     enum TimeBarCorner { LEFT, RIGHT }
     enum TimeBarContent { BOTH, USED, REMAINING }
     enum ClockIssue { NONE, TIME_ADJUSTED, DEVICE_RESTARTED, TIMEZONE_CHANGED, SESSION_UNRECONCILED, LEGACY_V22 }
+
+    static final class SessionReview {
+        final Profile profile;
+        final LocalDate day;
+        final String token;
+
+        private SessionReview(Profile profile, String value) {
+            this.profile = profile;
+            day = LocalDate.parse(value.substring(0, value.indexOf('/')));
+            token = value;
+        }
+    }
 
     static final class Snapshot {
         final boolean enabled;
@@ -83,6 +96,10 @@ final class FamilyProfileStore {
         final long childExtensionMs;
         final long xboxUsedMs;
         final long xboxExtensionMs;
+        final long childAdjustmentMs;
+        final long xboxAdjustmentMs;
+        final SessionReview childReview;
+        final SessionReview xboxReview;
         final boolean sessionDiagnostic;
         final long diagnosticLimitMs;
         final long diagnosticUsedMs;
@@ -112,10 +129,14 @@ final class FamilyProfileStore {
             sessionStartedWallMs = number(p, SESSION_STARTED_WALL, 0L);
             sessionCursorWallMs = number(p, SESSION_CURSOR_WALL, 0L);
             sessionQueryWallMs = number(p, SESSION_QUERY_WALL, 0L);
-            childUsedMs = number(p, usageKey(Profile.CHILD_TV, day), 0L);
+            childUsedMs = effectiveUsage(p, Profile.CHILD_TV, day);
+            childAdjustmentMs = number(p, adjustmentKey(Profile.CHILD_TV, day), 0L);
             childExtensionMs = number(p, extensionKey(Profile.CHILD_TV, day), 0L);
-            xboxUsedMs = number(p, usageKey(Profile.XBOX, day), 0L);
+            xboxUsedMs = effectiveUsage(p, Profile.XBOX, day);
+            xboxAdjustmentMs = number(p, adjustmentKey(Profile.XBOX, day), 0L);
             xboxExtensionMs = number(p, extensionKey(Profile.XBOX, day), 0L);
+            childReview = readReview(p, Profile.CHILD_TV);
+            xboxReview = readReview(p, Profile.XBOX);
             sessionDiagnostic = Boolean.parseBoolean(p.getProperty(SESSION_DIAGNOSTIC, "false"));
             diagnosticLimitMs = number(p, SESSION_DIAGNOSTIC_LIMIT, 0L);
             diagnosticUsedMs = number(p, SESSION_DIAGNOSTIC_USED, 0L);
@@ -125,6 +146,12 @@ final class FamilyProfileStore {
             timeBarCorner = enumValue(TimeBarCorner.class, p.getProperty(TIME_BAR_CORNER), TimeBarCorner.LEFT);
             timeBarContent = enumValue(TimeBarContent.class, p.getProperty(TIME_BAR_CONTENT), TimeBarContent.BOTH);
         }
+
+        SessionReview review(Profile profile) {
+            return profile == Profile.CHILD_TV ? childReview : profile == Profile.XBOX ? xboxReview : null;
+        }
+
+        boolean needsReview() { return childReview != null || xboxReview != null; }
 
         long remainingMs(Profile profile, LocalDate day) {
             if (profile == Profile.ADULT) return Long.MAX_VALUE;
@@ -353,6 +380,11 @@ final class FamilyProfileStore {
 
     /** Reads seven local days from the one private properties snapshot. */
     synchronized Map<LocalDate, Long> usageHistory(Profile profile, LocalDate throughDay, int dayCount) {
+        return usageHistory(profile, throughDay, dayCount, false);
+    }
+
+    synchronized Map<LocalDate, Long> usageHistory(Profile profile, LocalDate throughDay, int dayCount,
+                                                   boolean adjustments) {
         if (profile == null || profile == Profile.ADULT || throughDay == null || dayCount < 1 || dayCount > 31) {
             return Collections.emptyMap();
         }
@@ -362,7 +394,8 @@ final class FamilyProfileStore {
         LocalDate firstDay = throughDay.minusDays(dayCount - 1L);
         for (int i = 0; i < dayCount; i++) {
             LocalDate day = firstDay.plusDays(i);
-            result.put(day, number(p, usageKey(profile, day), 0L));
+            result.put(day, adjustments ? number(p, adjustmentKey(profile, day), 0L)
+                    : effectiveUsage(p, profile, day));
         }
         return Collections.unmodifiableMap(result);
     }
@@ -423,6 +456,7 @@ final class FamilyProfileStore {
                     p.getProperty(CLOCK_UNCERTAIN_REASON), ClockIssue.NONE);
             if (issue == ClockIssue.NONE || issue == ClockIssue.SESSION_UNRECONCILED) return -1L;
             if (issue == ClockIssue.LEGACY_V22) {
+                if (Boolean.parseBoolean(p.getProperty(CLOCK_LEGACY_TAINTED, "false"))) return -1L;
                 String issueDay = p.getProperty(CLOCK_ISSUE_DAY);
                 if (!validDay(issueDay) || day.toString().compareTo(issueDay) <= 0) return -1L;
             } else if (!automaticTimeEnabled
@@ -480,12 +514,10 @@ final class FamilyProfileStore {
         String target = targetPackage == null ? "" : targetPackage.trim();
         if (target.length() > 512) return false;
         Properties p = read();
-        if (storageError || p.getProperty(SESSION_PROFILE) != null) return false;
-        if (!observeClock(p, wallMillis, elapsedMillis, day, ZoneId.systemDefault().getId())) {
-            write(p);
-            return false;
-        }
-        if (Boolean.parseBoolean(p.getProperty(CLOCK_UNCERTAIN, "false"))) {
+        if (storageError || p.getProperty(SESSION_PROFILE) != null
+                || (profile != Profile.ADULT && p.containsKey(reviewKey(profile)))) return false;
+        observeClock(p, wallMillis, elapsedMillis, day, ZoneId.systemDefault().getId());
+        if (profile != Profile.ADULT && Boolean.parseBoolean(p.getProperty(CLOCK_UNCERTAIN, "false"))) {
             write(p);
             return false;
         }
@@ -644,6 +676,7 @@ final class FamilyProfileStore {
             clearSession(p);
             return new UsageUpdate(0L, new ArrayList<>(), write(p), false);
         }
+        boolean diagnostic = Boolean.parseBoolean(p.getProperty(SESSION_DIAGNOSTIC, "false"));
         boolean sampleCoherent = observeClock(p, wallMillis, elapsedMillis, day, accountingZone);
         boolean clockTrusted = sampleCoherent
                 && !Boolean.parseBoolean(p.getProperty(CLOCK_UNCERTAIN, "false"));
@@ -652,26 +685,37 @@ final class FamilyProfileStore {
         long previousWall = number(p, SESSION_CURSOR_WALL, wallMillis);
         boolean wasScreenOn = Boolean.parseBoolean(p.getProperty(SESSION_SCREEN_ON, "false"));
         boolean wasForeground = Boolean.parseBoolean(p.getProperty(SESSION_FOREGROUND, "false"));
-        boolean diagnostic = Boolean.parseBoolean(p.getProperty(SESSION_DIAGNOSTIC, "false"));
         boolean sessionIntervalCoherent = isSessionIntervalCoherent(previousWall, previousElapsed,
                 previousUptime, wallMillis, elapsedMillis, uptimeMillis);
         ClockIssue clockIssue = enumValue(ClockIssue.class,
                 p.getProperty(CLOCK_UNCERTAIN_REASON), ClockIssue.NONE);
         boolean recoverableClockMarker = sessionIntervalCoherent
                 && clockIssue != ClockIssue.SESSION_UNRECONCILED
-                && clockIssue != ClockIssue.TIMEZONE_CHANGED;
-        if ((!clockTrusted && !recoverableClockMarker)
-                || elapsedMillis < previousElapsed || uptimeMillis < previousUptime) {
-            // Retain the session when the interval cannot be apportioned safely. Adult recovery can
-            // end it later, but a clock correction or reboot must not erase its persisted cursor.
+                && clockIssue != ClockIssue.TIMEZONE_CHANGED && clockIssue != ClockIssue.LEGACY_V22;
+        if (!sessionIntervalCoherent || (!clockTrusted && !recoverableClockMarker)
+                || Boolean.parseBoolean(p.getProperty(SESSION_INTERRUPTED, "false"))) {
             p.setProperty(MUST_RETURN_HOME, "true");
-            markClockUncertain(p, ClockIssue.SESSION_UNRECONCILED);
-            setClockIssueAnchor(p, elapsedMillis, day);
+            long balance = profile == Profile.ADULT ? Long.MAX_VALUE
+                    : diagnostic ? diagnosticRemaining(p) : remaining(p, profile, day);
+            if (clockIssue == ClockIssue.TIME_ADJUSTED || clockIssue == ClockIssue.TIMEZONE_CHANGED) {
+                // A detected clock edit during an unverified interval requires global confirmation.
+                markClockUncertain(p, ClockIssue.SESSION_UNRECONCILED);
+            }
+            if (finish) {
+                // The other profile can start once the shared clock is trustworthy.
+                if (profile != Profile.ADULT && !diagnostic) {
+                    String lastDay = p.getProperty(SESSION_DAY, day.toString());
+                    p.putIfAbsent(reviewKey(profile), lastDay + "/" + java.util.UUID.randomUUID());
+                }
+                clearSession(p);
+            } else {
+                p.setProperty(SESSION_INTERRUPTED, "true");
+            }
             boolean saved = write(p);
-            return new UsageUpdate(0L, new ArrayList<>(), saved, diagnostic);
+            return new UsageUpdate(balance, new ArrayList<>(), saved, diagnostic);
         }
 
-        if (recoverableClockMarker) clearClockIssue(p);
+        if (recoverableClockMarker && profile != Profile.ADULT && !diagnostic) clearClockIssue(p);
 
         long elapsedDelta = elapsedMillis - previousElapsed;
         long uptimeDelta = uptimeMillis - previousUptime;
@@ -758,7 +802,7 @@ final class FamilyProfileStore {
         UsageUpdate update = reconcileForLauncherUpdate(wallMillis, elapsedMillis, uptimeMillis, day, zoneId);
         if (!update.saved || day == null) return false;
         Snapshot current = snapshot(day);
-        return !storageError && !current.clockUncertain && !current.sessionPending;
+        return !storageError && !current.clockUncertain && !current.sessionPending && !current.needsReview();
     }
 
     /** Uses the same persisted accounting path as a normal launcher return. */
@@ -772,59 +816,52 @@ final class FamilyProfileStore {
         }
     }
 
-    /** Clear a session after safe reconciliation or authenticated Adult review with conservative charging. */
-    synchronized boolean recoverInterruptedSession(long wallMillis, long elapsedMillis, long uptimeMillis,
-                                                    LocalDate day, String zoneId, boolean adultAuthenticated) {
+    private static String reviewKey(Profile profile) { return "review." + profile.name(); }
+
+    private static SessionReview readReview(Properties p, Profile profile) {
+        String value = p.getProperty(reviewKey(profile));
+        return value == null ? null : new SessionReview(profile, value);
+    }
+
+    /** Resolves exactly the review shown to the Adult, in the same write as any added minutes. */
+    synchronized boolean resolveSessionReview(SessionReview review, LocalDate day, LocalDate today,
+                                               int minutes, boolean authenticated) {
+        if (!authenticated || review == null || today == null || day == null || minutes < 0 || minutes > 1440
+                || day.isAfter(today) || (day.isBefore(review.day) && !day.equals(today))) return false;
         synchronized (STORAGE_FILE_LOCK) {
-        if (day == null) return false;
-        UsageUpdate update = reconcileForLauncherUpdate(wallMillis, elapsedMillis, uptimeMillis, day, zoneId);
-        if (!update.saved || storageError) return false;
-        Properties p = read();
-        if (storageError || p.getProperty(SESSION_PROFILE) == null) return !storageError;
-        if (!adultAuthenticated) return false;
-        reserveAmbiguousSessionUsage(p, day);
-        markClockUncertain(p, ClockIssue.SESSION_UNRECONCILED);
-        setClockIssueAnchor(p, elapsedMillis, day);
-        p.setProperty(MUST_RETURN_HOME, "true");
-        clearSession(p);
-        observeClock(p, wallMillis, elapsedMillis, day, zoneId);
-        return write(p);
+            Properties p = read();
+            String key = reviewKey(review.profile);
+            if (storageError || !review.token.equals(p.getProperty(key))) return false;
+            if (minutes > 0) {
+                if (Boolean.parseBoolean(p.getProperty(CLOCK_UNCERTAIN, "false"))) return false;
+                String adjustment = adjustmentKey(review.profile, day);
+                p.setProperty(adjustment, Long.toString(saturatedAdd(number(p, adjustment, 0L),
+                        minutes * FamilyTimePolicy.MINUTE_MS)));
+            }
+            p.remove(key);
+            return write(p);
         }
     }
 
-    /**
-     * Unknown time is never silently forgiven. Adult recovery reserves the remaining daily budget
-     * for the session date through today (up to 31 dates); this may overstate use, but cannot grant
-     * time after a reboot or clock edit. Already-recorded usage is only increased, never reset.
-     */
-    private static void reserveAmbiguousSessionUsage(Properties p, LocalDate currentDay) {
-        Profile profile;
-        try { profile = Profile.valueOf(p.getProperty(SESSION_PROFILE)); }
-        catch (Exception invalid) { return; }
-        if (profile == Profile.ADULT || Boolean.parseBoolean(p.getProperty(SESSION_DIAGNOSTIC, "false"))) return;
-        LocalDate sessionDay;
-        try { sessionDay = LocalDate.parse(p.getProperty(SESSION_DAY)); }
-        catch (Exception invalid) { sessionDay = currentDay; }
-        LocalDate first = sessionDay.isBefore(currentDay) ? sessionDay : currentDay;
-        LocalDate last = sessionDay.isAfter(currentDay) ? sessionDay : currentDay;
-        long span;
-        try { span = java.time.temporal.ChronoUnit.DAYS.between(first, last); }
-        catch (ArithmeticException overflow) { span = 32L; }
-        if (span > 30L) {
-            reserveRemainingForDay(p, profile, sessionDay);
-            if (!currentDay.equals(sessionDay)) reserveRemainingForDay(p, profile, currentDay);
-            return;
-        }
-        for (LocalDate date = first; !date.isAfter(last); date = date.plusDays(1L)) {
-            reserveRemainingForDay(p, profile, date);
+    synchronized boolean correctUsageToday(Profile profile, LocalDate day, int usedMinutes,
+                                            boolean authenticated) {
+        if (!authenticated || profile == null || profile == Profile.ADULT || day == null
+                || usedMinutes < 0 || usedMinutes > 1440) return false;
+        synchronized (STORAGE_FILE_LOCK) {
+            Properties p = read();
+            if (storageError || Boolean.parseBoolean(p.getProperty(CLOCK_UNCERTAIN, "false"))
+                    || profile.name().equals(p.getProperty(SESSION_PROFILE))) return false;
+            long recorded = number(p, usageKey(profile, day), 0L);
+            long adjustment = usedMinutes * FamilyTimePolicy.MINUTE_MS - recorded;
+            String key = adjustmentKey(profile, day);
+            if (adjustment == 0) p.remove(key);
+            else p.setProperty(key, Long.toString(adjustment));
+            return write(p);
         }
     }
 
-    private static void reserveRemainingForDay(Properties p, Profile profile, LocalDate day) {
-        long remainingMs = remaining(p, profile, day);
-        if (remainingMs <= 0L) return;
-        String key = usageKey(profile, day);
-        p.setProperty(key, Long.toString(saturatedAdd(number(p, key, 0L), remainingMs)));
+    synchronized long recordedUsage(Profile profile, LocalDate day) {
+        return number(read(), usageKey(profile, day), 0L);
     }
 
     private boolean observeClock(Properties p, long wallMillis, long elapsedMillis,
@@ -850,9 +887,9 @@ final class FamilyProfileStore {
             if (wallMillis < previousWall - CLOCK_TOLERANCE_MS) {
                 issue = ClockIssue.TIME_ADJUSTED;
             }
-            if (previousElapsed >= 0L && elapsedMillis < previousElapsed) {
+            if (previousElapsed >= 0L && elapsedMillis < previousElapsed && issue == ClockIssue.NONE) {
                 issue = ClockIssue.DEVICE_RESTARTED;
-            } else if (previousElapsed >= 0L) {
+            } else if (previousElapsed >= 0L && issue == ClockIssue.NONE) {
                 long wallDelta = wallMillis - previousWall;
                 long elapsedDelta = elapsedMillis - previousElapsed;
                 if (distance(wallDelta, elapsedDelta) > CLOCK_TOLERANCE_MS) {
@@ -876,7 +913,7 @@ final class FamilyProfileStore {
             ClockIssue existing = enumValue(ClockIssue.class, p.getProperty(CLOCK_UNCERTAIN_REASON), ClockIssue.NONE);
             if (existing == ClockIssue.LEGACY_V22) {
                 p.setProperty(CLOCK_LEGACY_TAINTED, "true");
-            } else {
+            } else if (existing != ClockIssue.SESSION_UNRECONCILED) {
                 markClockUncertain(p, issue);
                 setClockIssueAnchor(p, elapsedMillis, day);
             }
@@ -918,12 +955,7 @@ final class FamilyProfileStore {
         if (issue == ClockIssue.LEGACY_V22) {
             String issueDay = p.getProperty(CLOCK_ISSUE_DAY);
             if (!validDay(issueDay) || day.toString().compareTo(issueDay) <= 0) return;
-            if (Boolean.parseBoolean(p.getProperty(CLOCK_LEGACY_TAINTED, "false"))) {
-                // A date jump while migrating an unclassified v22 marker cannot be trusted.
-                // Reserve both independent profiles' current-day balances before reopening them.
-                reserveRemainingForDay(p, Profile.CHILD_TV, day);
-                reserveRemainingForDay(p, Profile.XBOX, day);
-            }
+            if (Boolean.parseBoolean(p.getProperty(CLOCK_LEGACY_TAINTED, "false"))) return;
             clearClockIssue(p);
             return;
         }
@@ -971,7 +1003,12 @@ final class FamilyProfileStore {
         long base = schedule(p, profile, day.getDayOfWeek()).budgetMs;
         long extra = number(p, extensionKey(profile, day), 0L);
         long budget = saturatedAdd(base, extra);
-        return Math.max(0L, budget - Math.min(budget, number(p, usageKey(profile, day), 0L)));
+        return Math.max(0L, budget - Math.min(budget, effectiveUsage(p, profile, day)));
+    }
+
+    private static long effectiveUsage(Properties p, Profile profile, LocalDate day) {
+        return Math.max(0L, saturatedAdd(number(p, usageKey(profile, day), 0L),
+                number(p, adjustmentKey(profile, day), 0L)));
     }
 
     private static void addUsage(Properties p, Profile profile, LocalDate day, long amount,
@@ -996,6 +1033,10 @@ final class FamilyProfileStore {
 
     private static String usageKey(Profile profile, LocalDate day) {
         return "used." + profile.name().toLowerCase(java.util.Locale.ROOT) + "." + day;
+    }
+
+    private static String adjustmentKey(Profile profile, LocalDate day) {
+        return "adjustment." + profile.name() + "." + day;
     }
 
     private static String extensionKey(Profile profile, LocalDate day) {
@@ -1089,6 +1130,7 @@ final class FamilyProfileStore {
         p.remove(SESSION_STARTED_WALL);
         p.remove(SESSION_CURSOR_WALL);
         p.remove(SESSION_QUERY_WALL);
+        p.remove(SESSION_INTERRUPTED);
         p.remove(SESSION_DIAGNOSTIC);
         p.remove(SESSION_DIAGNOSTIC_LIMIT);
         p.remove(SESSION_DIAGNOSTIC_USED);
@@ -1201,6 +1243,8 @@ final class FamilyProfileStore {
         for (String key : p.stringPropertyNames()) {
             if (key.startsWith("used.") || key.startsWith("extra.")) {
                 if (!validNonnegative(p.getProperty(key))) return false;
+            } else if (key.startsWith("adjustment.")) {
+                if (number(p, key, Long.MIN_VALUE) == Long.MIN_VALUE) return false;
             } else if (key.startsWith("warned.")) {
                 long value;
                 try { value = Long.parseLong(p.getProperty(key)); } catch (Exception ignored) { return false; }
@@ -1209,6 +1253,15 @@ final class FamilyProfileStore {
                 return false;
             }
         }
+        for (Profile profile : new Profile[] {Profile.CHILD_TV, Profile.XBOX}) {
+            String value = p.getProperty(reviewKey(profile));
+            if (value != null) {
+                int separator = value.indexOf('/');
+                if (separator < 1 || separator == value.length() - 1
+                        || !validDay(value.substring(0, separator))) return false;
+            }
+        }
+        if (!validBoolean(p.getProperty(SESSION_INTERRUPTED))) return false;
         String session = p.getProperty(SESSION_PROFILE);
         if (session != null) {
             try { Profile.valueOf(session); } catch (Exception invalid) { return false; }

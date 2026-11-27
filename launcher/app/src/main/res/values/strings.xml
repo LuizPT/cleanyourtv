@@ -305,4 +305,18 @@
         <item quantity="one">Added %1$d minute.</item>
         <item quantity="other">Added %1$d minutes.</item>
     </plurals>
+    <string name="family_review_session" tools:ignore="MissingTranslation">Review interrupted session</string>
+    <string name="family_review_summary" tools:ignore="MissingTranslation">%1$s · Last record %2$s · Recorded usage %3$s</string>
+    <string name="family_review_unknown" tools:ignore="MissingTranslation">Additional use could not be determined.</string>
+    <string name="family_review_no_use" tools:ignore="MissingTranslation">No additional use</string>
+    <string name="family_review_later" tools:ignore="MissingTranslation">Review later</string>
+    <string name="family_usage_correct" tools:ignore="MissingTranslation">Correct time used</string>
+    <string name="family_usage_correct_today" tools:ignore="MissingTranslation">Correct time used today</string>
+    <string name="family_usage_breakdown" tools:ignore="MissingTranslation">Recorded: %1$s · Adult adjustment: %2$s</string>
+    <string name="family_usage_adjust_hint" tools:ignore="MissingTranslation">Use left and right to change the selected value.</string>
+    <string name="family_usage_day" tools:ignore="MissingTranslation">Day: %1$s</string>
+    <string name="family_usage_additional_minutes" tools:ignore="MissingTranslation">Additional minutes: %1$d</string>
+    <string name="family_usage_total_minutes" tools:ignore="MissingTranslation">Total minutes used: %1$d</string>
+    <string name="family_usage_save_failed" tools:ignore="MissingTranslation">Could not save. Check the TV time and Adult access, then reopen this screen.</string>
+    <string name="family_usage_history_adjusted" tools:ignore="MissingTranslation">%1$s (adjustment %2$s)</string>
 </resources>

@@ -299,6 +299,82 @@ public final class FamilyProfileUiTest {
                 activity.findViewById(R.id.familyAdultAuthPanel));
     }
 
+    @Test public void adultReviewsPriorDayAndCorrectsLegacyUsageWithTheRemote() throws Exception {
+        LocalDate today = LocalDate.now(ZoneId.systemDefault());
+        Properties fixture = new Properties();
+        try (FileInputStream input = new FileInputStream(familyFile)) { fixture.load(input); }
+        fixture.setProperty("review.CHILD_TV", today.minusDays(1) + "/synthetic-reviewed-session");
+        fixture.setProperty("used.child_tv." + today, "3600000");
+        fixture.setProperty("used.xbox." + today, "660000");
+        try (FileOutputStream output = new FileOutputStream(familyFile)) { fixture.store(output, "synthetic review"); }
+        launchMainActivity();
+        awaitVisibleText(getString(R.string.family_select_profile));
+        clickView(R.id.familyProfileAdult);
+        awaitVisibleText(getString(R.string.family_adult_auth_subtitle));
+        enterSequence("UDLRUDLRUD");
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+        awaitVisibleText(getString(R.string.family_review_unknown));
+        clickExactText(getString(R.string.family_review_no_use));
+        FamilyProfileStore store = new FamilyProfileStore(familyFile);
+        assertNull("Adult approval must consume the review token", store.snapshot(today).childReview);
+        assertEquals("No additional use must preserve the original record", 3_600_000L,
+                store.snapshot(today).childUsedMs);
+        AccessibilityNodeInfo settings = awaitViewById(R.id.btnSettings);
+        assertNotNull(settings);
+        try {
+            assertTrue(settings.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK));
+        } finally {
+            settings.recycle();
+        }
+        awaitVisibleText(getString(R.string.family_management));
+        clickExactText(getString(R.string.family_management));
+        awaitVisibleText(getString(R.string.family_management));
+        clickView(R.id.familyManagementCardChild);
+        awaitVisibleText(getString(R.string.family_management_section_time));
+        if (!visibleText().contains(getString(R.string.family_usage_correct_today))) scrollActiveWindowToBottom();
+        clickExactText(getString(R.string.family_usage_correct_today));
+        awaitVisibleText(activity.getString(R.string.family_usage_total_minutes, 60));
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT);
+        awaitVisibleText(activity.getString(R.string.family_usage_total_minutes, 59));
+        clickExactText(getString(R.string.save));
+        assertEquals(3_600_000L, store.recordedUsage(FamilyProfileStore.Profile.CHILD_TV, today));
+        assertEquals(3_540_000L, store.snapshot(today).childUsedMs);
+        assertEquals(-60_000L, store.snapshot(today).childAdjustmentMs);
+        assertEquals(660_000L, store.snapshot(today).xboxUsedMs);
+    }
+
+    @Test public void adultAssignsAdditionalMinutesToTheChosenDay() throws Exception {
+        LocalDate today = LocalDate.now(ZoneId.systemDefault());
+        LocalDate yesterday = today.minusDays(1);
+        Properties fixture = new Properties();
+        try (FileInputStream input = new FileInputStream(familyFile)) { fixture.load(input); }
+        fixture.setProperty("review.CHILD_TV", yesterday + "/synthetic-dated-review");
+        fixture.setProperty("used.child_tv." + yesterday, "600000");
+        try (FileOutputStream output = new FileOutputStream(familyFile)) { fixture.store(output, "synthetic review date"); }
+        launchMainActivity();
+        awaitVisibleText(getString(R.string.family_select_profile));
+        clickView(R.id.familyProfileAdult);
+        awaitVisibleText(getString(R.string.family_adult_auth_subtitle));
+        enterSequence("UDLRUDLRUD");
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+        awaitVisibleText(getString(R.string.family_review_unknown));
+        clickExactText(getString(R.string.family_usage_correct));
+        java.time.format.DateTimeFormatter dateFormat = java.time.format.DateTimeFormatter
+                .ofLocalizedDate(java.time.format.FormatStyle.SHORT);
+        awaitVisibleText(activity.getString(R.string.family_usage_day, yesterday.format(dateFormat)));
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
+        awaitVisibleText(activity.getString(R.string.family_usage_day, today.format(dateFormat)));
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
+        awaitVisibleText(activity.getString(R.string.family_usage_additional_minutes, 1));
+        clickExactText(getString(R.string.save));
+        FamilyProfileStore store = new FamilyProfileStore(familyFile);
+        assertEquals(600_000L, store.snapshot(yesterday).childUsedMs);
+        assertEquals(60_000L, store.snapshot(today).childAdjustmentMs);
+        assertEquals(0L, store.recordedUsage(FamilyProfileStore.Profile.CHILD_TV, today));
+        assertNull(store.snapshot(today).childReview);
+    }
+
     @Test public void childCanExitToSelectorButHomeKeepsChildProfileActive() throws Exception {
         launchMainActivity();
         awaitVisibleText(getString(R.string.family_select_profile));
